@@ -23,7 +23,7 @@ from datetime import UTC, datetime
 from typing import Literal
 
 import requests
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from db.client import supabase
 
@@ -57,7 +57,7 @@ _BACKOFF_BASE = 2
 class RCAAnalysisResult(BaseModel):
     """Expected shape of the GenAI microservice response."""
     root_cause: str
-    confidence: float
+    confidence: float = Field(ge=0.0, le=1.0)
     severity: Literal["low", "medium", "high"]
     suggested_fixes: list[str]
     needs_human: bool

@@ -13,12 +13,14 @@ Covers
 ------
 1. Valid strict-JSON response → parses into AnalyzeResponse correctly.
 2. Response wrapped in markdown code fences → fence-stripping → same result.
-3. Malformed / non-JSON response → _fallback() returned (200, needs_human=True).
-4. JSON with wrong schema → ValidationError → _fallback().
+3. Malformed / non-JSON response → tries next model; falls back if all 3 fail.
+4. JSON with wrong schema or out-of-range confidence → tries next model; falls back if all 3 fail.
 5. 503 on the first model → fallthrough to the next model.
 6. 429 on the first model → fallthrough to the next model.
-7. Non-retryable error → immediate fallback (only 1 model tried).
-8. All models exhausted with retryable errors → fallback after 3 attempts.
+7. TimeoutError / DEADLINE_EXCEEDED on the first model → fallthrough to the next model.
+8. Empty or non-object JSON output on the first model → fallthrough to the next model.
+9. Non-retryable error → immediate fallback (only 1 model tried).
+10. All models exhausted with retryable errors → fallback after 3 attempts.
 """
 import json
 import os
@@ -116,14 +118,17 @@ def test_plain_fenced_json_parsed_correctly():
     assert res.json()["root_cause"] == VALID_GEMINI_JSON["root_cause"]
 
 
-# ── 3. Malformed JSON → _fallback ─────────────────────────────────────────────
+# ── 3. Malformed JSON → fallthrough across all 3 models → _fallback ───────────
 
-def test_malformed_json_triggers_fallback():
-    """Non-JSON text from Gemini → safe fallback response (200, needs_human=True)."""
-    with patch.object(
-        genai_main.client.models, "generate_content",
-        return_value=_mock_response("Sorry, I cannot help.")
-    ):
+def test_malformed_json_all_models_triggers_fallback():
+    """Non-JSON text from all 3 models → tries all 3, then safe fallback."""
+    call_count = {"n": 0}
+
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        return _mock_response("Sorry, I cannot help.")
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
         res = _test_client.post("/analyze", json=VALID_PAYLOAD)
 
     assert res.status_code == 200
@@ -131,22 +136,139 @@ def test_malformed_json_triggers_fallback():
     assert data["root_cause"] == "Unable to determine root cause reliably"
     assert data["needs_human"] is True
     assert data["confidence"] == 0.0
+    assert call_count["n"] == 3
 
 
-# ── 4. Wrong schema → ValidationError → fallback ─────────────────────────────
+def test_malformed_json_on_first_model_falls_through_to_next():
+    """Bad JSON on model #0 → tries model #1 and returns valid analysis."""
+    call_count = {"n": 0}
 
-def test_valid_json_with_wrong_schema_triggers_fallback():
-    """JSON that doesn't match AnalyzeResponse schema → ValidationError → fallback."""
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return _mock_response("not valid json")
+        return _mock_response(json.dumps(VALID_GEMINI_JSON))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
+        res = _test_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert res.status_code == 200
+    assert res.json()["root_cause"] == VALID_GEMINI_JSON["root_cause"]
+    assert call_count["n"] == 2
+
+
+# ── 4. Wrong schema / bad confidence / empty / non-object → fallthrough ──────
+
+def test_valid_json_with_wrong_schema_falls_through_then_fallback():
+    """Wrong schema on all 3 models → tries all 3, then fallback."""
     bad_schema = {"wrong_key": "oops", "confidence": "not-a-float"}
+    call_count = {"n": 0}
 
-    with patch.object(
-        genai_main.client.models, "generate_content",
-        return_value=_mock_response(json.dumps(bad_schema))
-    ):
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        return _mock_response(json.dumps(bad_schema))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
         res = _test_client.post("/analyze", json=VALID_PAYLOAD)
 
     assert res.status_code == 200
     assert res.json()["needs_human"] is True
+    assert call_count["n"] == 3
+
+
+def test_out_of_range_confidence_falls_through_to_next():
+    """Confidence > 1.0 fails validation on model #0 → falls through to model #1."""
+    bad_conf = dict(VALID_GEMINI_JSON, confidence=1.5)
+    call_count = {"n": 0}
+
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return _mock_response(json.dumps(bad_conf))
+        return _mock_response(json.dumps(VALID_GEMINI_JSON))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
+        res = _test_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert res.status_code == 200
+    assert res.json()["confidence"] == VALID_GEMINI_JSON["confidence"]
+    assert call_count["n"] == 2
+
+
+def test_empty_output_falls_through_to_next():
+    """Empty / None response.text on model #0 → falls through to model #1."""
+    call_count = {"n": 0}
+
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            m = MagicMock()
+            m.text = None
+            return m
+        return _mock_response(json.dumps(VALID_GEMINI_JSON))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
+        res = _test_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert res.status_code == 200
+    assert res.json()["root_cause"] == VALID_GEMINI_JSON["root_cause"]
+    assert call_count["n"] == 2
+
+
+def test_non_object_json_falls_through_to_next():
+    """Valid JSON array instead of object on model #0 → falls through to model #1."""
+    call_count = {"n": 0}
+
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return _mock_response('["not", "an", "object"]')
+        return _mock_response(json.dumps(VALID_GEMINI_JSON))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
+        res = _test_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert res.status_code == 200
+    assert res.json()["root_cause"] == VALID_GEMINI_JSON["root_cause"]
+    assert call_count["n"] == 2
+
+
+# ── 4b. Timeouts → fallthrough ───────────────────────────────────────────────
+
+def test_timeout_error_falls_through_to_next():
+    """TimeoutError on model #0 → tries model #1."""
+    call_count = {"n": 0}
+
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise TimeoutError("request timed out")
+        return _mock_response(json.dumps(VALID_GEMINI_JSON))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
+        res = _test_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert res.status_code == 200
+    assert res.json()["root_cause"] == VALID_GEMINI_JSON["root_cause"]
+    assert call_count["n"] == 2
+
+
+def test_deadline_exceeded_falls_through_to_next():
+    """504 DEADLINE_EXCEEDED error string on model #0 → tries model #1."""
+    call_count = {"n": 0}
+
+    def _side_effect(model, contents):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            raise Exception("504 DEADLINE_EXCEEDED")
+        return _mock_response(json.dumps(VALID_GEMINI_JSON))
+
+    with patch.object(genai_main.client.models, "generate_content", side_effect=_side_effect):
+        res = _test_client.post("/analyze", json=VALID_PAYLOAD)
+
+    assert res.status_code == 200
+    assert res.json()["root_cause"] == VALID_GEMINI_JSON["root_cause"]
+    assert call_count["n"] == 2
 
 
 # ── 5. 503 on first model → fallthrough ──────────────────────────────────────
