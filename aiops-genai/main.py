@@ -17,11 +17,18 @@ from typing import Literal
 from dotenv import load_dotenv
 from fastapi import FastAPI
 from google import genai
-from pydantic import BaseModel, ValidationError
+from google.genai import types
+from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
-client = genai.Client(api_key=os.getenv("AI_PROVIDER_KEY"))
+# Per-model request timeout in milliseconds (3 models × 10s ≤ rca_service timeout=35s)
+MODEL_TIMEOUT_MS = int(os.getenv("GENAI_MODEL_TIMEOUT_MS", "10000"))
+
+client = genai.Client(
+    api_key=os.getenv("AI_PROVIDER_KEY"),
+    http_options=types.HttpOptions(timeout=MODEL_TIMEOUT_MS),
+)
 
 app = FastAPI(title="AI Ops GenAI Service")
 
@@ -38,7 +45,7 @@ class AnalyzeRequest(BaseModel):
 class AnalyzeResponse(BaseModel):
     """Structured RCA result — must match what rca_service.py expects to persist."""
     root_cause: str
-    confidence: float          # 0.0 – 1.0
+    confidence: float = Field(ge=0.0, le=1.0)
     severity: Literal["low", "medium", "high"]
     suggested_fixes: list[str]
     needs_human: bool
@@ -85,15 +92,29 @@ Incident context:
 # Endpoint
 # ---------------------------------------------------------------------------
 
+_RETRYABLE_ERROR_MARKERS = (
+    "503",
+    "504",
+    "429",
+    "404",
+    "unavailable",
+    "not_found",
+    "resource_exhausted",
+    "deadline_exceeded",
+    "timeout",
+    "timed out",
+)
+
+
 @app.post("/analyze", response_model=AnalyzeResponse)
 def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
     """
     Analyze an incident and return a structured RCA result.
-    Tries multiple models in order; falls back safely if all fail.
+    Tries 3 models in order on timeouts, 429s/transient errors, or bad output;
+    falls back safely if all fail.
     """
     prompt = PROMPT_TEMPLATE.format(context=request.context)
 
-    # Try models in order — move to next if one is 503/404
     models_to_try = [
         "gemini-flash-lite-latest",
         "gemini-flash-latest",
@@ -108,7 +129,11 @@ def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
                 contents=prompt,
             )
 
-            raw_text = response.text.strip()
+            raw_text = (response.text or "").strip()
+            if not raw_text:
+                print(f"[genai] {model_name} returned empty output — trying next model", flush=True)
+                continue
+
             print(f"[genai] {model_name} responded: {raw_text[:300]}", flush=True)
 
             # Strip accidental markdown code fences if Gemini adds them
@@ -120,16 +145,24 @@ def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
                 ).strip()
 
             parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                print(f"[genai] {model_name} returned non-object JSON — trying next model", flush=True)
+                continue
+
             return AnalyzeResponse(**parsed)
 
-        except (json.JSONDecodeError, ValidationError, KeyError) as e:
-            print(f"[genai] {model_name} parse error: {type(e).__name__}: {e}", flush=True)
-            return _fallback(request.incident_id)
+        except (json.JSONDecodeError, ValidationError, KeyError, TypeError) as e:
+            print(f"[genai] {model_name} bad output ({type(e).__name__}: {e}) — trying next model", flush=True)
+            continue
+
+        except TimeoutError as e:
+            print(f"[genai] {model_name} timed out ({type(e).__name__}: {e}) — trying next model", flush=True)
+            continue
 
         except Exception as e:
             err = str(e)
             print(f"[genai] {model_name} failed: {type(e).__name__}: {err[:200]}", flush=True)
-            if any(code in err for code in ("503", "429", "404", "UNAVAILABLE", "NOT_FOUND")):
+            if any(marker in err.lower() for marker in _RETRYABLE_ERROR_MARKERS):
                 continue
             return _fallback(request.incident_id)
 
